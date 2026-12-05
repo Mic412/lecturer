@@ -1,0 +1,121 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['*.zip', '*.md', 'docs/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate the project
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for z in *.zip; do
+            tmp=$(mktemp -d); unzip -q -o "$z" -d "$tmp"; rm -rf "$tmp/__MACOSX"
+            top=$(find "$tmp" -mindepth 1 -maxdepth 1)
+            if [ "$(echo "$top" | wc -l)" -eq 1 ] && [ -d "$top" ]; then src="$top"; else src="$tmp"; fi
+            cp -R "$src"/. ./
+          done
+          if [ ! -f build.gradle.kts ]; then
+            f=$(find . -maxdepth 3 -name build.gradle.kts -not -path './.git/*' | head -1)
+            if [ -n "$f" ]; then cp -R "$(dirname "$f")"/. ./; fi
+          fi
+          if [ ! -f build.gradle.kts ] || [ ! -d src ]; then
+            echo "::error::build.gradle.kts or src is missing from the repository. Files at the root:"
+            ls -la; find . -maxdepth 3 -not -path './.git*' | head -80
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Tests
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle test --no-daemon --stacktrace 2>&1 | tee test.log
+
+      - name: Build the app folder
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle createDistributable --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Zip the portable app
+        shell: pwsh
+        run: |
+          $dir = Get-ChildItem -Path build/compose/binaries/main/app -Directory | Select-Object -First 1
+          if (-not $dir) { throw "The app folder was not produced." }
+          Compress-Archive -Path $dir.FullName -DestinationPath LectureHall-Windows-portable.zip -Force
+          (Get-FileHash LectureHall-Windows-portable.zip -Algorithm SHA256).Hash | Out-File LectureHall-Windows-portable.zip.sha256
+
+      - name: Build the installer
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle packageMsi --no-daemon --stacktrace 2>&1 | tee installer.log
+
+      - name: Collect the installer
+        shell: pwsh
+        run: |
+          $m = Get-ChildItem -Path build/compose/binaries -Recurse -Filter *.msi | Select-Object -First 1
+          if ($m) { Copy-Item $m.FullName LectureHall-Windows-installer.msi }
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: LectureHall-Windows
+          path: |
+            LectureHall-Windows-portable.zip
+            LectureHall-Windows-portable.zip.sha256
+            LectureHall-Windows-installer.msi
+          if-no-files-found: error
+
+      - name: Publish as the latest release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          body: |
+            Windows build. Unzip LectureHall-Windows-portable.zip and run LectureHall.exe, or run the .msi to install. See INSTALL.md.
+          files: |
+            LectureHall-Windows-portable.zip
+            LectureHall-Windows-portable.zip.sha256
+            LectureHall-Windows-installer.msi
+
+      - name: Errors, if any
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### Compiler and test errors"
+            echo '```'
+            grep -hE "^e: |error:|FAILED|Exception" build.log test.log 2>/dev/null | sort -u | head -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
