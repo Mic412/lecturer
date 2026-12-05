@@ -1,0 +1,63 @@
+name: Unzip upload
+
+# Upload a .zip to the root of the repository (Add file, Upload files). This unpacks it into the repository,
+# removes the zip, and starts the iOS build. Workflow files are never overwritten by this job: GitHub does not
+# let an automatic job change .github/workflows, so those two files are added by hand once.
+
+on:
+  push:
+    branches: [main]
+    paths: ['*.zip']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: unzip
+  cancel-in-progress: false
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack every zip at the repository root
+        id: unpack
+        run: |
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then echo "found=no" >> "$GITHUB_OUTPUT"; echo "No zip at the repository root."; exit 0; fi
+          for z in "${zips[@]}"; do
+            echo "Unpacking $z"
+            tmp=$(mktemp -d)
+            unzip -q -o "$z" -d "$tmp"
+            rm -rf "$tmp/__MACOSX"
+            find "$tmp" -name ".DS_Store" -delete
+            # A zip with one top-level folder is unpacked from inside that folder.
+            top=$(find "$tmp" -mindepth 1 -maxdepth 1)
+            if [ "$(echo "$top" | wc -l)" -eq 1 ] && [ -d "$top" ]; then src="$top"; else src="$tmp"; fi
+            rsync -a --exclude='.git/' --exclude='.github/' "$src"/ ./
+            rm -f "$z"
+          done
+          echo "found=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Commit the unpacked files
+        if: steps.unpack.outputs.found == 'yes'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282舫憹actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "Nothing changed."; else
+            git commit -m "Unpack uploaded zip"
+            git push
+          fi
+
+      - name: Start the Windows build
+        if: steps.unpack.outputs.found == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run windows.yml --ref main
+
